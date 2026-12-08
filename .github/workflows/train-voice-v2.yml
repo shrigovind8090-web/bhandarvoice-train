@@ -1,0 +1,132 @@
+name: train-voice-v2
+
+on:
+  workflow_dispatch:
+    inputs:
+      epochs:
+        description: "max epochs (total)"
+        required: false
+        default: "400"
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore previous progress
+        uses: actions/cache@v4
+        with:
+          path: |
+            training
+            ds
+          key: bhandar-v2-${{ github.run_id }}
+          restore-keys: |
+            bhandar-v2-
+
+      - name: System tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq espeak-ng build-essential python3-dev git curl unzip openssl
+
+      - name: Python 3.10
+        run: |
+          pip install -q uv
+          uv python install 3.10
+          uv venv --python 3.10 venv
+          ./venv/bin/python --version
+
+      - name: Packages
+        run: |
+          V=./venv/bin/python
+          uv pip install --python $V -q "pip<24" "setuptools<81" wheel cython "numpy<2" six future typing_extensions
+          uv pip install --python $V -q "torch==1.13.1" --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python $V -q "pytorch-lightning==1.7.7" "torchmetrics==0.11.4" librosa onnxruntime
+          uv pip install --python $V -q piper-phonemize || echo "phonemize missing"
+
+      - name: Piper
+        run: |
+          V=./venv/bin/python
+          rm -rf piper
+          git clone -q --depth 1 https://github.com/rhasspy/piper.git piper
+          uv pip install --python $V -q -e ./piper/src/python --no-deps
+          cd piper/src/python && PATH=$GITHUB_WORKSPACE/venv/bin:$PATH bash build_monotonic_align.sh
+          cd $GITHUB_WORKSPACE
+          $V -c "import torch, pytorch_lightning, onnxruntime, pkg_resources, librosa, numpy, six; import piper_phonemize; print('imports ok', torch.__version__)"
+
+      - name: Dataset
+        run: |
+          if [ -f ds/metadata.csv ]; then
+            echo "dataset already present"
+          else
+            mkdir -p ds
+            curl -sL "https://drive.google.com/uc?export=download&id=1O44y5w6Gg47e7rXiAoDrMopHger3j7gt" -o ds.zip
+            cd ds && unzip -q -o ../ds.zip && cd ..
+          fi
+          echo "wav count: $(ls ds/wav/*.wav | wc -l)"
+
+      - name: Preprocess
+        run: |
+          if [ -f training/config.json ]; then
+            echo "phonemes already done"
+          else
+            cd piper/src/python
+            $GITHUB_WORKSPACE/venv/bin/python -m piper_train.preprocess \
+              --language hi --input-dir $GITHUB_WORKSPACE/ds --output-dir $GITHUB_WORKSPACE/training \
+              --dataset-format ljspeech --single-speaker --sample-rate 16000
+          fi
+
+      - name: Train (resumes if a checkpoint exists)
+        continue-on-error: true
+        timeout-minutes: 300
+        run: |
+          cd piper/src/python
+          CK=$(ls -t $GITHUB_WORKSPACE/training/lightning_logs/version_*/checkpoints/*.ckpt 2>/dev/null | head -1)
+          RESUME=""
+          if [ -n "$CK" ]; then
+            RESUME="--resume_from_checkpoint $CK"
+            echo "resuming from: $CK"
+          else
+            echo "starting fresh"
+          fi
+          $GITHUB_WORKSPACE/venv/bin/python -m piper_train \
+            --dataset-dir $GITHUB_WORKSPACE/training \
+            --accelerator cpu --devices 1 \
+            --batch-size 16 --validation-split 0.05 \
+            --max_epochs ${{ github.event.inputs.epochs }} \
+            --checkpoint-epochs 5 --precision 32 --quality x-low $RESUME
+
+      - name: Export latest model
+        if: always()
+        run: |
+          cd piper/src/python
+          CK=$(ls -t $GITHUB_WORKSPACE/training/lightning_logs/version_*/checkpoints/*.ckpt 2>/dev/null | head -1)
+          echo "checkpoint: $CK"
+          if [ -n "$CK" ]; then
+            $GITHUB_WORKSPACE/venv/bin/python -m piper_train.export_onnx "$CK" $GITHUB_WORKSPACE/model.onnx
+            cp $GITHUB_WORKSPACE/training/config.json $GITHUB_WORKSPACE/model.onnx.json
+            cd $GITHUB_WORKSPACE
+            tar -czf model.tar.gz model.onnx model.onnx.json
+            if [ -n "${{ secrets.MODEL_PASS }}" ]; then
+              openssl enc -aes-256-cbc -pbkdf2 -salt -in model.tar.gz -out model.tar.gz.enc -k "${{ secrets.MODEL_PASS }}"
+              rm -f model.tar.gz model.onnx model.onnx.json
+              echo "encrypted ok - plain files deleted"
+            else
+              echo "WARNING: MODEL_PASS not set - model is NOT encrypted"
+            fi
+            echo "last epoch reached:"
+            ls -t $GITHUB_WORKSPACE/training/lightning_logs/version_*/checkpoints/*.ckpt | head -1
+          else
+            echo "no checkpoint"
+          fi
+
+      - name: Upload model
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bhandar-model-${{ github.run_number }}
+          path: |
+            model.tar.gz.enc
+            model.tar.gz
+          if-no-files-found: warn
